@@ -2,58 +2,58 @@
 #include <cstring>
 #include <string>
 #include <vector>
- 
+
 namespace {
- 
+
 using RequestFn = id (*)(id, SEL, id, id);
 using SetNavFn = void (*)(id, SEL, id);
 using NavFn = void (*)(id, SEL, id, id, id);
- 
+
 RequestFn request_method = nullptr;
 SetNavFn nav_method = nullptr;
- 
+
 struct NavMethod {
     Class cls;
     NavFn method;
 };
- 
+
 std::vector<NavMethod> nav_methods;
- 
+
 const char *get_utf8(id string) {
     if (!string) return nullptr;
     return ((const char *(*)(id, SEL))objc_msgSend)(string, sel_registerName("UTF8String"));
 }
- 
+
 std::string nsstring_to_std(id string) {
     const char *value = get_utf8(string);
     return value ? std::string(value) : std::string();
 }
- 
+
 id std_to_nsstring(const char *value) {
     return ((id (*)(id, SEL, const char *))objc_msgSend)(
         (id)objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), value);
 }
- 
+
 id std_to_nsstring(const std::string &value) {
     return std_to_nsstring(value.c_str());
 }
- 
+
 bool is_http_url(id url) {
     id scheme = ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("scheme"));
     std::string value = nsstring_to_std(scheme);
     return value == "http" || value == "https";
 }
- 
+
 // redirect graphql
 id redirect_request(id self, SEL cmd, id request, id completion_handler) {
     if (!request_method) return nullptr;
     id outgoing_request = request;
- 
+
     if (request) {
         id url = ((id (*)(id, SEL))objc_msgSend)(request, sel_registerName("URL"));
         id absolute_string = url ? ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("absoluteString")) : nullptr;
         std::string absolute = nsstring_to_std(absolute_string);
- 
+
         if (absolute.find("graphql.epicgames.com") != std::string::npos) {
             id path_object = ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("path"));
             id query_object = ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("query"));
@@ -63,7 +63,7 @@ id redirect_request(id self, SEL cmd, id request, id completion_handler) {
                 redirected_url += "?";
                 redirected_url += nsstring_to_std(query_object);
             }
- 
+
             id ns_url = ((id (*)(id, SEL, id))objc_msgSend)(
                 (id)objc_getClass("NSURL"), sel_registerName("URLWithString:"), std_to_nsstring(redirected_url));
             id mutable_request = ((id (*)(id, SEL))objc_msgSend)(request, sel_registerName("mutableCopy"));
@@ -73,53 +73,73 @@ id redirect_request(id self, SEL cmd, id request, id completion_handler) {
             }
         }
     }
- 
+
     return request_method(self, cmd, outgoing_request, completion_handler);
 }
- 
+
 NavMethod *find_hook(Class cls) {
     for (NavMethod &hook : nav_methods) {
         if (hook.cls == cls) return &hook;
     }
     return nullptr;
 }
- 
+
+// The game's sign-in screen asks this before it opens an address. The answer is given by calling
+// decision_handler once: 0 is WKNavigationActionPolicyCancel, 1 is WKNavigationActionPolicyAllow.
 void nav_policy(id self, SEL cmd, id web_view, id navigation_action, id decision_handler) {
+    using DecisionBlock = void (^)(long);
     Class cls = (Class)((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("class"));
     NavMethod *hook = find_hook(cls);
-    if (!hook || !hook->method) return;
-    NavFn original = hook->method;
- 
+    NavFn original = hook ? hook->method : nullptr;
+
+    // A frame inside a page is let through.
+    id target_frame = navigation_action
+        ? ((id (*)(id, SEL))objc_msgSend)(navigation_action, sel_registerName("targetFrame")) : nullptr;
+    if (target_frame && !((BOOL (*)(id, SEL))objc_msgSend)(target_frame, sel_registerName("isMainFrame"))) {
+        if (decision_handler) ((DecisionBlock)decision_handler)(1);
+        return;
+    }
+
     id request = navigation_action
         ? ((id (*)(id, SEL))objc_msgSend)(navigation_action, sel_registerName("request")) : nullptr;
     id url = request ? ((id (*)(id, SEL))objc_msgSend)(request, sel_registerName("URL")) : nullptr;
- 
-    if (url && is_http_url(url)) {
-        id absolute_string = ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("absoluteString"));
-        std::string absolute = nsstring_to_std(absolute_string);
-        const char *target = nullptr;
-        if (absolute.find("/id/login") != std::string::npos) {
-            target = PARTYHUB_LOGIN_URL;
-        } else if (absolute.find("/id/register") != std::string::npos) {
-            target = PARTYHUB_REGISTER_URL;
+
+    // An address that is not a web page is the game's own to answer. The sign-in page ends by going to
+    // com.epicgames.fortnite://authorize/?code=..., and this is where the game takes that code.
+    if (!url || !is_http_url(url)) {
+        if (original) {
+            original(self, cmd, web_view, navigation_action, decision_handler);
+        } else if (decision_handler) {
+            ((DecisionBlock)decision_handler)(1);
         }
- 
-        if (target) {
-            using DecisionBlock = void (^)(long);
-            ((DecisionBlock)decision_handler)(1); // WKNavigationActionPolicyCancel
-            id target_url = ((id (*)(id, SEL, id))objc_msgSend)(
-                (id)objc_getClass("NSURL"), sel_registerName("URLWithString:"), std_to_nsstring(target));
-            id target_request = ((id (*)(id, SEL, id))objc_msgSend)(
-                (id)objc_getClass("NSURLRequest"), sel_registerName("requestWithURL:"), target_url);
-            if (target_request) {
-                ((void (*)(id, SEL, id))objc_msgSend)(web_view, sel_registerName("loadRequest:"), target_request);
-            }
-            return;
+        return;
+    }
+
+    id absolute_string = ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("absoluteString"));
+    std::string absolute = nsstring_to_std(absolute_string);
+    const char *target = nullptr;
+    if (absolute.find("/id/login") != std::string::npos) {
+        target = PARTYHUB_LOGIN_URL;
+    } else if (absolute.find("/id/register") != std::string::npos) {
+        target = PARTYHUB_REGISTER_URL;
+    }
+
+    // A web page is answered here and never passed on to the game: the game turns away every page that
+    // is not Epic's own, the backend's sign-in page included, and Epic's page is then what loads.
+    if (decision_handler) ((DecisionBlock)decision_handler)(1);
+
+    // Epic's sign-in and sign-up pages are replaced by the backend's.
+    if (target) {
+        id target_url = ((id (*)(id, SEL, id))objc_msgSend)(
+            (id)objc_getClass("NSURL"), sel_registerName("URLWithString:"), std_to_nsstring(target));
+        id target_request = target_url ? ((id (*)(id, SEL, id))objc_msgSend)(
+            (id)objc_getClass("NSURLRequest"), sel_registerName("requestWithURL:"), target_url) : nullptr;
+        if (target_request) {
+            ((void (*)(id, SEL, id))objc_msgSend)(web_view, sel_registerName("loadRequest:"), target_request);
         }
     }
-    original(self, cmd, web_view, navigation_action, decision_handler);
 }
- 
+
 void set_nav(id self, SEL cmd, id delegate_obj) {
     if (delegate_obj) {
         Class cls = (Class)((id (*)(id, SEL))objc_msgSend)(delegate_obj, sel_registerName("class"));
@@ -133,14 +153,14 @@ void set_nav(id self, SEL cmd, id delegate_obj) {
             }
         }
     }
- 
+
     if (nav_method) {
         nav_method(self, cmd, delegate_obj);
     }
 }
- 
+
 }
- 
+
 void start_partyhub(void) {
     Class session_class = (Class)objc_getClass("NSURLSession");
     SEL data_task_selector = sel_registerName("dataTaskWithRequest:completionHandler:");
@@ -149,7 +169,7 @@ void start_partyhub(void) {
         request_method = (RequestFn)method_getImplementation(data_task_method);
         method_setImplementation(data_task_method, (IMP)redirect_request);
     }
- 
+
     Class web_view_class = (Class)objc_getClass("WKWebView");
     SEL set_delegate_selector = sel_registerName("setNavigationDelegate:");
     Method set_delegate_method = web_view_class ? class_getInstanceMethod(web_view_class, set_delegate_selector) : nullptr;
@@ -158,26 +178,26 @@ void start_partyhub(void) {
         method_setImplementation(set_delegate_method, (IMP)set_nav);
     }
 }
- 
+
 // very ud protocol
 BOOL can_init_with_request(Class self, SEL cmd, id req) {
     if (!req)
         return NO;
- 
+
     id (*msgSend_id)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
     id url = msgSend_id(req, sel_registerName("URL"));
     if (!url)
         return NO;
- 
+
     id abs_url = msgSend_id(url, sel_registerName("absoluteString"));
     if (!abs_url)
         return NO;
- 
+
     const char* (*msgSend_cstr)(id, SEL) = (const char* (*)(id, SEL))objc_msgSend;
     const char* cstr = msgSend_cstr(abs_url, sel_registerName("UTF8String"));
     if (!cstr)
         return NO;
- 
+
     const char* EPIC_DOMAINS[] = {
         "game-social.epicgames.com",
         "ol.epicgames.com",
@@ -186,20 +206,20 @@ BOOL can_init_with_request(Class self, SEL cmd, id req) {
         "ak.epicgames.com",
         "epicgames.dev"
     };
- 
+
     for (const char* domain : EPIC_DOMAINS) {
         if (strstr(cstr, domain) != nullptr) {
             return YES;
         }
     }
- 
+
     return NO;
 }
- 
+
 BOOL can_init_with_task(Class self, SEL cmd, id task) {
     if (!task)
         return NO;
- 
+
     id (*msgSend_id)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
     id req = msgSend_id(task, sel_registerName("currentRequest"));
     if (!req) {
@@ -207,23 +227,23 @@ BOOL can_init_with_task(Class self, SEL cmd, id task) {
         if (!req)
             return NO;
     }
- 
+
     return can_init_with_request(self, sel_registerName("canInitWithRequest:"), req);
 }
- 
+
 id canonical_request_for_request(Class self, SEL cmd, id request) {
     return request;
 }
- 
+
 void start_loading(id self, SEL cmd) {
     if (!self)
         return;
- 
+
     id (*msgSend_id)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
     id (*msgSend_id_id)(id, SEL, id) = (id (*)(id, SEL, id))objc_msgSend;
     void (*msgSend_void_id)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
     void (*msgSend_void_id_id)(id, SEL, id, id) = (void (*)(id, SEL, id, id))objc_msgSend;
- 
+
     id og_req = msgSend_id(self, sel_registerName("request"));
     if (!og_req) return;
     id request = msgSend_id(og_req, sel_registerName("mutableCopy"));
@@ -235,17 +255,17 @@ void start_loading(id self, SEL cmd) {
     if (!components) return;
     id path = msgSend_id(url, sel_registerName("path"));
     id query = msgSend_id(url, sel_registerName("query"));
- 
+
     msgSend_void_id(components, sel_registerName("setPath:"), path);
     msgSend_void_id(components, sel_registerName("setQuery:"), query);
- 
+
     id new_url = msgSend_id(components, sel_registerName("URL"));
     if (!new_url) return;
     msgSend_void_id(request, sel_registerName("setURL:"), new_url);
- 
+
     id client = msgSend_id(self, sel_registerName("client"));
     if (!client) return;
- 
+
     ((void (*)(id, SEL, id, id, id))objc_msgSend)(
         client,
         sel_registerName("URLProtocol:wasRedirectedToRequest:redirectResponse:"),
@@ -253,10 +273,10 @@ void start_loading(id self, SEL cmd) {
         request,
         nullptr
     );
- 
+
     ((void (*)(id, SEL))objc_msgSend)(request, sel_registerName("release"));
 }
- 
+
 void stop_loading(id self, SEL cmd) {
     // idk what to put here...
 }
